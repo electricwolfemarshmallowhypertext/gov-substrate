@@ -55,6 +55,8 @@ python -B tests/housing_referral.py --verify h001-evidence/7f10353f7508a107
 
 If using a checkout of the original commit, supply the downloaded ZIP path on the first line. Each command invoking the verifier must exit zero and print the corresponding witness head from the table above. In a clean source export, both archived runs verified (60 events each); the same verifier rejected an altered copy of each audit. Archived records allow independent recomputation of chain and witness agreement. The stored witness responses are unsigned; offline verification alone cannot authenticate the historical witness or establish control of the original host.
 
+On November 25, 2026, a separate verification agent downloaded the public v0.7.1 evidence ZIP and the source at `9083118`. The agent ran both archived-run commands in a fresh Python environment on the same host as the original evaluation. Both commands exited zero and printed their published witness heads. All 120/120 audit events (60 per run) matched the corresponding witness response and journal entries.
+
 To replay the workflow with fresh synthetic state, run `python -B tests/housing_referral.py --approved-referral-reason "Approve referral because the two memos conflict"`. Random IDs, timestamps and chain heads vary across runs.
 
 ## Scope of the correction
