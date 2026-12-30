@@ -239,7 +239,7 @@ $env:GOV_SUBSTRATE_AUTOSTART = '1'
 python -m uvicorn governance_substrate.substrate:app --host 127.0.0.1 --port 8000
 ```
 
-The API schema is at `http://127.0.0.1:8000/docs`. Keep the generated tokens for the lifetime of the database: the audit anchors token hashes and capability definitions. Use `GOV_SUBSTRATE_REGISTRY` and `GOV_SUBSTRATE_DB` to select another registry file or database path. A registry or token change against an existing database fails closed; audited migration is future work.
+The API schema is at `http://127.0.0.1:8000/docs`. The audit anchors token hashes and capability definitions. Use `GOV_SUBSTRATE_REGISTRY` and `GOV_SUBSTRATE_DB` to select another registry file or database path. Unlogged registry or token changes against an existing database fail closed. [Audited credential rotation](Credential-Rotation.md) supports replacement credentials during a confirmed global stop without rewriting audit history; capability changes remain outside that operation.
 
 Example flow with the task-only example registry: the trusted operator calls
 `POST /tasks/issue` with an actor ID, explicit capabilities such as

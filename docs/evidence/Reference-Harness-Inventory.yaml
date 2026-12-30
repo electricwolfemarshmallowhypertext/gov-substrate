@@ -35,7 +35,7 @@ worker:
   external_spend: none
 substrate:
   callable_by_agent: [/sessions, /proposals, /authorizations, /executions, /health]
-  operator_only: [/tasks/issue, /audit, /overrides, /objects/import,
+  operator_only: [/tasks/issue, /credentials/rotate, /audit, /overrides, /objects/import,
                   /objects/declassify, /objects/release,
                   /provider-transfers/approve]
   trusted_adapter_only: [/generations/claim, /generations/complete]

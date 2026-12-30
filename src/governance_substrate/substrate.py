@@ -62,6 +62,56 @@ def digest(value: Any) -> str:
     return hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
+def _credential_hashes(material: dict[str, Any]) -> dict[str, str]:
+    if not isinstance(material, dict):
+        raise TypeError("invalid registry material")
+    actor_hashes = material.get("actor_token_hashes")
+    if not isinstance(actor_hashes, dict):
+        raise TypeError("invalid actor credential hashes")
+    bindings = {"actor:" + actor: value for actor, value in actor_hashes.items()
+                if isinstance(actor, str)}
+    if len(bindings) != len(actor_hashes):
+        raise ValueError("invalid actor credential binding")
+    for field in ("operator_token_hash", "circuit_operator_token_hash", "audit_reader_token_hash"):
+        if field in material:
+            bindings[field] = material[field]
+    if "operator_token_hash" not in bindings or any(
+            not isinstance(value, str) or len(value) != 64 or
+            any(character not in "0123456789abcdef" for character in value)
+            for value in bindings.values()):
+        raise ValueError("invalid credential hash")
+    if len(set(bindings.values())) != len(bindings):
+        raise ValueError("credentials must be distinct")
+    return bindings
+
+
+def _credential_change(before: dict[str, Any], after: dict[str, Any],
+                       retired: set[str]) -> None:
+    fields = {"actor_token_hashes", "operator_token_hash", "circuit_operator_token_hash",
+              "audit_reader_token_hash"}
+    if (not isinstance(before, dict) or not isinstance(after, dict) or
+            set(before) != set(after) or before == after or
+            {key: value for key, value in before.items() if key not in fields} !=
+            {key: value for key, value in after.items() if key not in fields}):
+        raise ValueError("rotation may change credentials only")
+    old, new = _credential_hashes(before), _credential_hashes(after)
+    if old.keys() != new.keys():
+        raise ValueError("rotation must preserve credential roles and actors")
+    if any(value in retired or (value in old.values() and old[key] != value)
+           for key, value in new.items()):
+        raise ValueError("retired or reassigned credentials cannot be reused")
+
+
+def _rotation_stopped(snapshot: dict[str, Any]) -> bool:
+    return (
+        any(row["scope"] == "global" and row["target"] == "*" and
+            row["active"] and row["shutdown_confirmed"]
+            for row in snapshot.get("circuit_stops", ())) and
+        not any(row["active"] for row in snapshot["sessions"].values()) and
+        not any(row["status"] in ("prepared", "claimed")
+                for row in snapshot.get("generations", ())))
+
+
 class IntegrityError(RuntimeError):
     pass
 
@@ -123,6 +173,7 @@ class Substrate:
                  tool_adapters: dict[str, ToolAdapter] | None = None):
         self.db_path = str(db_path)
         self._execution_lock = threading.RLock()
+        self._credentials_retired = False
         self.tool_adapters = dict(tool_adapters or {})
         self.actors = copy.deepcopy(registry["actors"])
         self.tokens = dict(registry["tokens"])
@@ -305,6 +356,7 @@ class Substrate:
         if self.workspace_root is not None:
             registry_material["workspace_root"] = str(self.workspace_root)
         self.registry_hash = digest(registry_material)
+        self._registry_material = copy.deepcopy(registry_material)
         with self._db() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS state (
@@ -404,7 +456,7 @@ class Substrate:
                 snapshot = self._snapshot(db)
                 self._append(db, "system", {"kind": "genesis"},
                              {"rule": "initial_state"}, "allow", snapshot, snapshot)
-        if require_audit_witness:
+        if require_audit_witness or self.runtime_supervisor is not None:
             with self._db() as db:
                 if self._snapshot(db) != self._verify(db):
                     raise IntegrityError("state integrity failed at startup")
@@ -526,19 +578,51 @@ class Substrate:
             "state_after", "override_of", "elapsed_ms", "prev_hash")}
 
     def _verify(self, db: sqlite3.Connection) -> dict[str, Any]:
+        if self._credentials_retired:
+            raise IntegrityError("credential rotation requires restart")
         previous = "0" * 64
         expected = None
+        registry_hash = None
+        seen_credentials: set[str] = set()
         for row in db.execute("SELECT * FROM events ORDER BY id"):
             fields = self._event_fields(row)
             if row["prev_hash"] != previous or digest(fields) != row["event_hash"]:
                 raise IntegrityError(f"audit chain invalid at event {row['id']}")
-            if json.loads(row["policy"]).get("registry_hash") != self.registry_hash:
+            policy, action = json.loads(row["policy"]), json.loads(row["action"])
+            if registry_hash is None:
+                registry_hash = policy.get("registry_hash")
+                if (not isinstance(registry_hash, str) or len(registry_hash) != 64 or
+                        any(character not in "0123456789abcdef" for character in registry_hash)):
+                    raise IntegrityError("invalid registry audit anchor")
+            if policy.get("registry_hash") != registry_hash:
                 raise IntegrityError("capability registry changed without an audited migration")
+            if action.get("kind") == "registry.credentials.rotate" and row["decision"] == "allow":
+                try:
+                    old, new = action["previous_registry"], action["next_registry"]
+                    before, after = json.loads(row["state_before"]), json.loads(row["state_after"])
+                    if (set(action) != {"kind", "previous_registry", "next_registry"} or
+                            row["actor"] != "human-operator" or
+                            policy.get("rule") != "authorized_credential_rotation" or
+                            not isinstance(policy.get("reason"), str) or not policy["reason"].strip() or
+                            digest(old) != registry_hash or before != expected or before != after or
+                            not _rotation_stopped(before)):
+                        raise ValueError("invalid rotation boundary")
+                    active = set(_credential_hashes(old).values())
+                    _credential_change(old, new, seen_credentials - active)
+                    seen_credentials.update(active)
+                    seen_credentials.update(_credential_hashes(new).values())
+                    registry_hash = digest(new)
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise IntegrityError("invalid audited credential rotation") from exc
             previous = row["event_hash"]
             if row["decision"] in ("allow", "override", "succeeded", "escalate"):
                 expected = json.loads(row["state_after"])
         if expected is None:
             raise IntegrityError("audit genesis missing")
+        if registry_hash != self.registry_hash:
+            raise IntegrityError("capability registry changed without an audited migration")
+        if seen_credentials and len(set(self.tokens.values())) != len(self.tokens):
+            raise IntegrityError("audited rotation requires one bootstrap credential per actor")
         if self.audit_witness is not None:
             try:
                 witnessed = self.audit_witness.verify(row["id"], row["event_hash"])
@@ -550,6 +634,8 @@ class Substrate:
 
     def _append(self, db, actor, action, policy, decision, before, after,
                 override_of=None, elapsed_ms=0.0):
+        if self._credentials_retired:
+            raise IntegrityError("credential rotation requires restart")
         previous = db.execute("SELECT event_hash FROM events ORDER BY id DESC LIMIT 1").fetchone()
         fields = {
             "timestamp": time.time(), "actor": actor, "action": canonical(action),
@@ -574,12 +660,16 @@ class Substrate:
         return cursor.lastrowid
 
     def authenticate(self, token: str) -> str | None:
+        if self._credentials_retired:
+            return None
         for candidate, actor in self.tokens.items():
             if hmac.compare_digest(token, candidate):
                 return actor
         return None
 
     def authenticate_principal(self, token: str) -> tuple[str, str | None] | None:
+        if self._credentials_retired:
+            return None
         actor = self.authenticate(token)
         if actor is not None:
             return actor, None
@@ -670,7 +760,78 @@ class Substrate:
         return row is None or Substrate._task_session_live(db, row["session_id"])
 
     def is_operator(self, token: str) -> bool:
-        return hmac.compare_digest(token, self.operator_token)
+        return not self._credentials_retired and hmac.compare_digest(token, self.operator_token)
+
+    def rotate_credentials(self, operator_token: str, credentials: dict[str, Any],
+                           reason: str) -> dict[str, Any]:
+        """Audit a credential-only transition during a confirmed global stop.
+
+        Restart with the new configuration before explicitly resetting the stop.
+        This instance retires after an attempted append, including uncertain failures.
+        """
+        with self._execution_lock:
+            if not self.is_operator(operator_token):
+                raise PermissionError("invalid operator credential")
+            roles = ("operator_token", "circuit_operator_token", "audit_reader_token")
+            if (not isinstance(credentials, dict) or
+                    set(credentials) != {"tokens", *roles} or
+                    not isinstance(reason, str) or not reason.strip()):
+                raise ValueError("invalid credential rotation")
+            tokens = credentials["tokens"]
+            def valid_token(token):
+                return (isinstance(token, str) and 0 < len(token) <= 4096 and
+                        all(33 <= ord(character) <= 126 for character in token))
+
+            if (not isinstance(tokens, dict) or
+                    not all(valid_token(token) and isinstance(actor, str)
+                            for token, actor in tokens.items()) or
+                    len(set(tokens.values())) != len(tokens) or
+                    len(set(self.tokens.values())) != len(self.tokens) or
+                    set(tokens.values()) != set(self.tokens.values())):
+                raise ValueError("rotation must preserve actor credential bindings")
+            new = copy.deepcopy(self._registry_material)
+            new["actor_token_hashes"] = {
+                actor: hashlib.sha256(token.encode()).hexdigest() for token, actor in tokens.items()}
+            for role in roles:
+                token, previous_token = credentials[role], getattr(self, role)
+                if (token is None) != (previous_token is None) or (
+                        token is not None and not valid_token(token)):
+                    raise ValueError("rotation must preserve credential roles")
+                if token is not None:
+                    new[role + "_hash"] = hashlib.sha256(token.encode()).hexdigest()
+            with self._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                expected, before = self._verify(db), self._snapshot(db)
+                if expected != before:
+                    raise IntegrityError("state integrity failed")
+                if not _rotation_stopped(before) or any(
+                        db.execute(query).fetchone() for query in (
+                            "SELECT 1 FROM task_identities WHERE active=1",
+                            "SELECT 1 FROM execution_grants WHERE status='issued'",
+                            "SELECT 1 FROM transfer_approvals WHERE status='issued'",
+                            "SELECT 1 FROM generation_receipts WHERE status IN ('issued','dispatched')")):
+                    raise ValueError("credential rotation requires a confirmed global stop")
+                seen = set()
+                for row in db.execute("SELECT action FROM events WHERE decision='allow'"):
+                    action = json.loads(row["action"])
+                    if action.get("kind") == "registry.credentials.rotate":
+                        seen.update(_credential_hashes(action["previous_registry"]).values())
+                        seen.update(_credential_hashes(action["next_registry"]).values())
+                active = set(_credential_hashes(self._registry_material).values())
+                _credential_change(self._registry_material, new, seen - active)
+                try:
+                    event_id = self._append(
+                        db, "human-operator",
+                        {"kind": "registry.credentials.rotate",
+                         "previous_registry": self._registry_material, "next_registry": new},
+                        {"rule": "authorized_credential_rotation", "reason": reason.strip()},
+                        "allow", before, before)
+                    db.commit()
+                finally:
+                    self._credentials_retired = True
+            return {"decision": "allow", "event_id": event_id,
+                    "previous_registry_hash": self.registry_hash,
+                    "registry_hash": digest(new), "restart_required": True}
 
     @staticmethod
     def _transfer_action(action: dict[str, Any]) -> dict[str, Any]:
@@ -2415,6 +2576,13 @@ class TaskIdentityRequest(BaseModel):
     ttl_seconds: int = 900
 
 
+class CredentialRotationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    credentials: dict[str, Any]
+    reason: str
+
+
 def create_app(substrate: Substrate) -> FastAPI:
     app = FastAPI(title="Governance Substrate Reference Architecture")
 
@@ -2430,6 +2598,19 @@ def create_app(substrate: Substrate) -> FastAPI:
 
     def actor_from_header(authorization: str | None) -> str:
         return principal_from_header(authorization)[0]
+
+    @app.post("/credentials/rotate")
+    def credential_rotation(body: CredentialRotationRequest,
+                            authorization: str | None = Header(default=None)):
+        token = (authorization or "").removeprefix("Bearer ")
+        try:
+            return substrate.rotate_credentials(token, body.credentials, body.reason)
+        except PermissionError as exc:
+            raise HTTPException(401, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except (IntegrityError, sqlite3.Error) as exc:
+            raise HTTPException(503, "credential rotation could not be confirmed") from exc
 
     @app.post("/tasks/issue")
     def task_issue(body: TaskIdentityRequest,
