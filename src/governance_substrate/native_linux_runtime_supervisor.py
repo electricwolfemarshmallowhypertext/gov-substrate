@@ -338,6 +338,20 @@ class NativeLinuxRuntimeSupervisor:
                 pass
 
     @staticmethod
+    def _wait_cgroup_empty(cgroup: Path, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while True:
+            events = dict(line.split() for line in
+                          (cgroup / "cgroup.events").read_text(encoding="ascii").splitlines())
+            if events.get("populated") == "0":
+                return True
+            if events.get("populated") != "1":
+                raise RuntimeError("native Linux cgroup population unavailable")
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+    @staticmethod
     def _wait_gone(record: dict, timeout: float = 5.0) -> bool:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -370,7 +384,6 @@ class NativeLinuxRuntimeSupervisor:
         return self._wait_gone(record)
 
     def _remove_state(self, generation_id: str) -> None:
-        self._record_path(generation_id).unlink(missing_ok=True)
         execution = self._execution_dir(generation_id)
         if execution.parent == self.run_dir and execution.exists():
             shutil.rmtree(execution)
@@ -380,6 +393,7 @@ class NativeLinuxRuntimeSupervisor:
                 cgroup.rmdir()
             except OSError as error:
                 raise RuntimeError("native Linux cgroup cleanup failed") from error
+        self._record_path(generation_id).unlink(missing_ok=True)
 
     def stop(self, generation_ids: tuple[str, ...]) -> tuple[StopResult, ...]:
         with self._lock:
@@ -393,6 +407,15 @@ class NativeLinuxRuntimeSupervisor:
         try:
             record = self._read_record(generation_id)
             if record is None:
+                cgroup = self._cgroup_dir(generation_id)
+                if cgroup.exists():
+                    runtime_id = str(cgroup)
+                    self._kill_cgroup(cgroup)
+                    if not self._wait_cgroup_empty(cgroup):
+                        raise RuntimeError("unjournaled worker exit unverified")
+                    self._remove_state(generation_id)
+                    return StopResult(generation_id, self.runtime_name, runtime_id,
+                                      True, "stopped")
                 return StopResult(
                     generation_id, self.runtime_name, None, True, "absent"
                 )
@@ -417,13 +440,17 @@ class NativeLinuxRuntimeSupervisor:
             )
 
     def reconcile(self) -> tuple[StopResult, ...]:
-        generations = []
+        generations = set()
         for path in sorted(self.worker_dir.glob("*.json")):
             generation_id = path.stem
             self._validate_generation(generation_id)
             self._read_record(generation_id)
-            generations.append(generation_id)
-        return self.stop(tuple(generations))
+            generations.add(generation_id)
+        for path in sorted(self.project_cgroup.iterdir()):
+            if path.is_dir():
+                self._validate_generation(path.name)
+                generations.add(path.name)
+        return self.stop(tuple(sorted(generations)))
 
     def cleanup_project(self) -> None:
         self.reconcile()

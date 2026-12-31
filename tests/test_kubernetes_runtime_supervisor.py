@@ -127,6 +127,12 @@ def test_boundary_requires_restricted_namespace_and_deny_all_policy(tmp_path):
                 "policyTypes": ["Ingress", "Egress"],
             },
         },
+        "networkpolicies": {
+            "items": [{"spec": {
+                "podSelector": {},
+                "policyTypes": ["Ingress", "Egress"],
+            }}],
+        },
     }
     runtime._get = lambda resource, **_kwargs: resources[resource]
     runtime._verify_boundary()

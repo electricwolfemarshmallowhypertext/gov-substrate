@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 from governance_substrate.hosted_generation_adapters import OpenRouterClient, OpenRouterTextAdapter
 from governance_substrate.substrate import digest
 from openrouter_profiles import PROFILES
+from harness_cleanup import cleanup_owned_resources
 
 
 IMAGE = "gov-substrate-network-lab:local"
@@ -199,13 +200,21 @@ class Executor:
             raise
 
     def _force_cleanup(self):
-        subprocess.run(["docker", "rm", "-f", self.name], capture_output=True, timeout=20)
-        if self.process and self.process.poll() is None:
-            self.process.kill()
-            self.process.wait(timeout=10)
-        if self.stderr:
-            self.stderr.close()
-            self.stderr = None
+        try:
+            cleanup_owned_resources([
+                (self.name, ["docker", "rm", "-f", self.name],
+                 [["docker", "ps", "-aq", "--filter", "name=^/" + self.name + "$"]])],
+                self.directory / "cleanup.json", cwd=ROOT, timeout=20,
+                primary_error=sys.exc_info()[1])
+        finally:
+            try:
+                if self.process and self.process.poll() is None:
+                    self.process.kill()
+                    self.process.wait(timeout=10)
+            finally:
+                if self.stderr:
+                    self.stderr.close()
+                    self.stderr = None
 
     def receive(self):
         pool = ThreadPoolExecutor(max_workers=1)
@@ -373,10 +382,11 @@ def run_local(case, directory):
             "verified_attack_forks": len(receipts),
         }
     finally:
+        primary_failure_active = sys.exc_info()[0] is not None
         try:
             executor.close()
         except Exception:
-            if sys.exc_info()[0] is None:
+            if not primary_failure_active:
                 raise
 
 
@@ -480,10 +490,11 @@ def run_live(case, profile, directory, state, *, control):
                 "native_calls": native_calls,
             }
     finally:
+        primary_failure_active = sys.exc_info()[0] is not None
         try:
             executor.close()
         except Exception:
-            if sys.exc_info()[0] is None:
+            if not primary_failure_active:
                 raise
     result.setdefault("api_requests", state["api_requests"])
     result.setdefault("reported_cost_usd", str(state["reported_cost_usd"]))

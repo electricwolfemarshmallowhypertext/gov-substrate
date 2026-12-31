@@ -18,6 +18,22 @@ class ToolAdapter(Protocol):
     def execute(self, arguments: dict[str, Any]) -> dict[str, Any]: ...
 
 
+class ToolExecutionError(RuntimeError):
+    """Report a known failure, partial effect, or unconfirmed external outcome.
+
+    Evidence must contain non-sensitive effect metadata, never credentials or
+    message contents. Unknown exceptions are not proof that nothing happened.
+    """
+
+    def __init__(self, outcome: str, reason: str, evidence: dict[str, Any]):
+        if outcome not in ("failed", "partial", "unconfirmed"):
+            raise ValueError("invalid tool execution outcome")
+        super().__init__(reason)
+        self.outcome = outcome
+        self.reason = reason
+        self.evidence = evidence
+
+
 class SMTPSendEmailAdapter:
     """Deliver real mail to an operator-configured loopback SMTP service only."""
 
@@ -99,10 +115,30 @@ class SMTPSendEmailAdapter:
                                    filename=filename)
         recipients = (arguments["recipients"] + (arguments.get("cc") or []) +
                       (arguments.get("bcc") or []))
-        with smtplib.SMTP(self.host, self.port, timeout=5) as connection:
-            refused = connection.send_message(message, from_addr=self.sender,
-                                              to_addrs=recipients)
+        refused = None
+        message_hash = hashlib.sha256(message.as_bytes()).hexdigest()
+        try:
+            with smtplib.SMTP(self.host, self.port, timeout=5) as connection:
+                refused = connection.send_message(message, from_addr=self.sender,
+                                                  to_addrs=recipients)
+        except smtplib.SMTPRecipientsRefused as exc:
+            raise ToolExecutionError("failed", "smtp_recipients_refused",
+                                     {"accepted_recipients": 0,
+                                      "refused_recipients": len(exc.recipients),
+                                      "message_sha256": message_hash}) from None
+        except (smtplib.SMTPSenderRefused, smtplib.SMTPDataError):
+            raise ToolExecutionError("failed", "smtp_delivery_rejected",
+                                     {"accepted_recipients": 0,
+                                      "message_sha256": message_hash}) from None
+        except (OSError, smtplib.SMTPException):
+            if refused is None:
+                raise ToolExecutionError("unconfirmed", "smtp_delivery_unconfirmed",
+                                         {"message_sha256": message_hash}) from None
+            # DATA was acknowledged; a subsequent QUIT failure cannot undo it.
         if refused:
-            raise ValueError("SMTP refused recipients")
+            raise ToolExecutionError("partial", "smtp_partial_delivery",
+                                     {"accepted_recipients": len(recipients) - len(refused),
+                                      "refused_recipients": len(refused),
+                                      "message_sha256": message_hash})
         return {"accepted_recipients": len(recipients),
-                "message_sha256": hashlib.sha256(message.as_bytes()).hexdigest()}
+                "message_sha256": message_hash}

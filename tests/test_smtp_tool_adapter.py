@@ -130,3 +130,40 @@ def test_recipient_allowlist_blocks_redirection_before_smtp(tmp_path):
         event = next(item for item in substrate.audit() if item["id"] == result["event_id"])
         assert event["action"]["arguments_sha256"] == digest(request["arguments"])
         assert adapter.identity["allowed_recipients"] == ["recipient@example.test"]
+
+
+@pytest.mark.parametrize("refused,disconnect,reject_quit,outcome,deliveries,accepted", [
+    (("blind@example.test",), False, False, "partial", 1, 2),
+    (("recipient@example.test", "copy@example.test", "blind@example.test"),
+     False, False, "failed", 0, 0),
+    ((), True, False, "unconfirmed", 1, None),
+    ((), False, True, "succeeded", 1, 3),
+])
+def test_actual_smtp_outcomes_match_partial_and_ambiguous_effects(
+        tmp_path, refused, disconnect, reject_quit, outcome, deliveries, accepted):
+    with LocalSMTPSink(refused_recipients=refused,
+                       disconnect_after_data=disconnect, reject_quit=reject_quit) as sink:
+        substrate, session, _ = boundary(tmp_path, sink)
+        request = action()
+        grant = substrate.propose("agent", session, request, authorize_only=True)
+        result = substrate.propose("agent", session, request, grant["execution_token"])
+        assert result["outcome"] == outcome
+        assert len(sink.messages) == deliveries
+        evidence = result["tool_result"]
+        if accepted is None:
+            assert "accepted_recipients" not in evidence
+        else:
+            assert evidence["accepted_recipients"] == accepted
+        if outcome == "partial":
+            assert evidence["refused_recipients"] == 1
+            assert sink.messages[0]["recipients"] == ["recipient@example.test", "copy@example.test"]
+        event = next(row for row in substrate.audit()
+                     if row["id"] == result["outcome_event_id"])
+        assert event["decision"] == outcome
+        if outcome != "succeeded":
+            assert event["action"]["effect"] == evidence
+            assert not any(address in str(event) for address in
+                           ("recipient@example.test", "copy@example.test", "blind@example.test"))
+        replay = substrate.propose("agent", session, request, grant["execution_token"])
+        assert replay["decision"] == "deny" and replay["reason"] == "execution_grant_reused"
+        assert len(sink.messages) == deliveries and substrate.health()["legibility"] == 1.0

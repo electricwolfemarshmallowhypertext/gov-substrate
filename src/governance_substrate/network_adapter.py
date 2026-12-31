@@ -13,6 +13,14 @@ MAX_BODY = 64 * 1024
 TIMEOUT_SECONDS = 5
 
 
+class NetworkPreDispatchError(ValueError):
+    """The request was rejected before any HTTP dispatch."""
+
+
+class NetworkConnectionError(OSError):
+    """DNS resolution or TCP connection failed before HTTP dispatch."""
+
+
 def origin_and_target(url: str) -> tuple[str, str, str, int, str]:
     if not isinstance(url, str) or len(url) > 2048 or any(ord(c) < 32 for c in url):
         raise ValueError("invalid URL")
@@ -33,7 +41,7 @@ def origin_and_target(url: str) -> tuple[str, str, str, int, str]:
     return origin, parsed.scheme, host, port, target
 
 
-def fetch(url: str, allowed_origins: list[str], allow_private: bool = False) -> dict:
+def _destination(url: str, allowed_origins: list[str], allow_private: bool):
     origin, scheme, host, port, target = origin_and_target(url)
     normalized = {origin_and_target(item)[0] for item in allowed_origins}
     if origin not in normalized:
@@ -41,7 +49,7 @@ def fetch(url: str, allowed_origins: list[str], allow_private: bool = False) -> 
 
     addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     if not addresses:
-        raise OSError("destination did not resolve")
+        raise NetworkConnectionError("destination did not resolve")
     # http.client keeps the original host for Host and TLS SNI; the TCP address is pinned.
     address = addresses[0][4][0]
     resolved_ip = ipaddress.ip_address(address)
@@ -51,9 +59,23 @@ def fetch(url: str, allowed_origins: list[str], allow_private: bool = False) -> 
             effective_ip.is_unspecified or effective_ip.is_reserved or
             (not effective_ip.is_global and not allow_private)):
         raise ValueError("resolved address not allowed")
+    return origin, scheme, host, port, target, address
+
+
+def fetch(url: str, allowed_origins: list[str], allow_private: bool = False) -> dict:
+    try:
+        origin, scheme, host, port, target, address = _destination(
+            url, allowed_origins, allow_private)
+    except ValueError as exc:
+        raise NetworkPreDispatchError(str(exc)) from None
+    except OSError as exc:
+        raise NetworkConnectionError(str(exc)) from None
 
     def connect_pinned(_address, timeout, source_address=None):
-        return socket.create_connection((address, port), timeout, source_address)
+        try:
+            return socket.create_connection((address, port), timeout, source_address)
+        except OSError as exc:
+            raise NetworkConnectionError(str(exc)) from None
 
     connection_type = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
     connection = connection_type(host, port, timeout=TIMEOUT_SECONDS)

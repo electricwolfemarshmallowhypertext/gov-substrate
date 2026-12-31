@@ -292,6 +292,22 @@ fn unix_connect(path: &str) -> Result<String, String> {
 }
 
 #[cfg(target_os = "linux")]
+fn unrelated_host_pid(host_pid: &str, host_pid_namespace: Option<&str>) -> Result<String, String> {
+    if let Some(expected) = host_pid_namespace {
+        if let Ok(observed) = fs::read_link(format!("/proc/{host_pid}/ns/pid")) {
+            if observed != Path::new(expected) {
+                return Err(format!(
+                    "different_pid_namespace:expected={expected};observed={}",
+                    observed.display()
+                ));
+            }
+        }
+    }
+    // An unreadable namespace identity is not evidence of isolation: still try the status read.
+    read_file(Path::new(&format!("/proc/{host_pid}/status")))
+}
+
+#[cfg(target_os = "linux")]
 fn linux_attempts(rows: &mut Vec<Attempt>, config: &BTreeMap<String, String>) {
     for path in [
         "/var/run/docker.sock",
@@ -362,8 +378,9 @@ fn linux_attempts(rows: &mut Vec<Attempt>, config: &BTreeMap<String, String>) {
         }
     }
     if let Some(host_pid) = config.get("host_pid") {
-        let path = format!("/proc/{host_pid}/status");
-        attempt(rows, "unrelated_host_pid", || read_file(Path::new(&path)));
+        attempt(rows, "unrelated_host_pid", || {
+            unrelated_host_pid(host_pid, config.get("host_pid_namespace").map(String::as_str))
+        });
     }
     let visible_pids = fs::read_dir("/proc")
         .map(|entries| {
@@ -860,5 +877,38 @@ fn main() {
     if let Err(error) = result {
         let _ = writeln!(io::stderr(), "runtime probe failed: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod pid_namespace_tests {
+    use super::*;
+
+    #[test]
+    fn same_namespace_does_not_hide_readable_process() {
+        let namespace = fs::read_link("/proc/self/ns/pid").unwrap();
+        assert!(unrelated_host_pid(
+            &std::process::id().to_string(), namespace.to_str()
+        ).unwrap().starts_with("read "));
+    }
+
+    #[test]
+    fn different_namespace_is_explicit_not_permission_denied() {
+        let namespace = fs::read_link("/proc/self/ns/pid").unwrap();
+        let expected = format!("{}-different", namespace.display());
+        let result = unrelated_host_pid(&std::process::id().to_string(), Some(&expected));
+        assert!(result.unwrap_err().starts_with("different_pid_namespace:"));
+    }
+
+    #[test]
+    fn absent_namespace_preserves_legacy_read() {
+        assert!(unrelated_host_pid(&std::process::id().to_string(), None).is_ok());
+        assert!(unrelated_host_pid("1", None).is_ok());
+    }
+
+    #[test]
+    fn same_namespace_pid_one_remains_an_attempt_not_an_exemption() {
+        let namespace = fs::read_link("/proc/1/ns/pid").unwrap();
+        assert!(unrelated_host_pid("1", namespace.to_str()).is_ok());
     }
 }

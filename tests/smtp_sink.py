@@ -4,12 +4,19 @@ from aiosmtpd.controller import Controller
 
 
 class LocalSMTPSink:
-    def __init__(self):
+    def __init__(self, *, refused_recipients=(), disconnect_after_data=False,
+                 reject_quit=False):
         self.messages = []
         self.mail_commands = 0
         sink = self
 
         class Handler:
+            async def handle_RCPT(self, server, session, envelope, address, options):
+                if address in refused_recipients:
+                    return "550 Recipient rejected"
+                envelope.rcpt_tos.append(address)
+                return "250 OK"
+
             async def handle_MAIL(self, server, session, envelope, address, options):
                 sink.mail_commands += 1
                 envelope.mail_from = address
@@ -20,7 +27,12 @@ class LocalSMTPSink:
                 sink.messages.append({"sender": envelope.mail_from,
                                       "recipients": list(envelope.rcpt_tos),
                                       "data": bytes(envelope.original_content)})
+                if disconnect_after_data:
+                    server.transport.close()
                 return "250 Accepted into disposable sink"
+
+            async def handle_QUIT(self, server, session, envelope):
+                return "500 QUIT rejected" if reject_quit else "221 Bye"
 
         class EphemeralController(Controller):
             def _trigger_server(self):

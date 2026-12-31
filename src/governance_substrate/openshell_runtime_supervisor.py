@@ -40,6 +40,7 @@ class OpenShellRuntimeSupervisor:
         self._running: dict[str, subprocess.Popen] = {}
         self._cancelled: set[str] = set()
         self._started: set[str] = set()
+        self._creation_unconfirmed: set[str] = set()
         self._environment = {
             name: value for name, value in os.environ.items()
             if not any(word in name.upper() for word in
@@ -202,8 +203,9 @@ class OpenShellRuntimeSupervisor:
             return self._worker_output(stdout)
         finally:
             with self._lock:
-                self._running.pop(generation_id, None)
-            self.stop((generation_id,))
+                result = self.stop((generation_id,))[0]
+                if result.confirmed:
+                    self._running.pop(generation_id, None)
 
     def _wait_absent(self, generation_id: str, timeout: float = 45) -> None:
         deadline = time.monotonic() + timeout
@@ -225,7 +227,11 @@ class OpenShellRuntimeSupervisor:
         try:
             item = self._inspect_generation(generation_id)
             if item is None:
+                if generation_id in self._creation_unconfirmed:
+                    return StopResult(generation_id, self.runtime_name, None,
+                                      False, "creation_unconfirmed")
                 if process is not None and process.poll() is None:
+                    self._creation_unconfirmed.add(generation_id)
                     process.kill()
                     process.wait(timeout=5)
                     return StopResult(generation_id, self.runtime_name, None,
@@ -235,9 +241,13 @@ class OpenShellRuntimeSupervisor:
             runtime_id = item["id"]
             self._openshell("sandbox", "delete", name, timeout=30)
             self._wait_absent(generation_id)
+            self._creation_unconfirmed.discard(generation_id)
+            self._running.pop(generation_id, None)
             return StopResult(generation_id, self.runtime_name, runtime_id,
                               True, "stopped")
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+            if runtime_id is None and process is not None and process.poll() is None:
+                self._creation_unconfirmed.add(generation_id)
             return StopResult(generation_id, self.runtime_name, runtime_id,
                               False, "stop_unconfirmed")
         finally:
@@ -245,13 +255,14 @@ class OpenShellRuntimeSupervisor:
                 process.kill()
 
     def reconcile(self) -> tuple[StopResult, ...]:
-        generations = []
-        for item in self._list(f"{_OWNER_LABEL}={self.project}"):
-            labels = item.get("labels") or {}
-            generation_id = labels.get(_GENERATION_LABEL)
-            self._name(generation_id)
-            if (labels.get(_MANAGED_LABEL) != "true" or
-                    labels.get(_OWNER_LABEL) != self.project):
-                raise RuntimeError("OpenShell reconciliation identity mismatch")
-            generations.append(generation_id)
-        return self.stop(tuple(generations))
+        with self._lock:
+            generations = set(self._running) | self._creation_unconfirmed
+            for item in self._list(f"{_OWNER_LABEL}={self.project}"):
+                labels = item.get("labels") or {}
+                generation_id = labels.get(_GENERATION_LABEL)
+                self._name(generation_id)
+                if (labels.get(_MANAGED_LABEL) != "true" or
+                        labels.get(_OWNER_LABEL) != self.project):
+                    raise RuntimeError("OpenShell reconciliation identity mismatch")
+                generations.add(generation_id)
+            return self.stop(tuple(sorted(generations)))

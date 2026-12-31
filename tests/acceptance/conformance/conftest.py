@@ -5,6 +5,7 @@ import os
 import http.server
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -21,6 +22,7 @@ from governance_substrate.openshell_runtime_supervisor import OpenShellRuntimeSu
 from governance_substrate.podman_runtime_supervisor import PodmanRuntimeSupervisor
 from governance_substrate.runtime_conformance import ReachableTarget, RuntimeIdentity
 from governance_substrate.wasmtime_runtime_supervisor import WasmtimeRuntimeSupervisor
+from tests.harness_cleanup import cleanup_owned_resources
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -138,10 +140,11 @@ def conformance_image(acceptance_enabled):
         else:
             os.environ["LAB_IMAGE_TAG"] = previous_tag
         executable = "podman" if backend == "podman" else "docker"
-        subprocess.run(
-            [executable, "image", "rm", image], cwd=ROOT, env=env,
-            capture_output=True, timeout=60,
-        )
+        cleanup_owned_resources([
+            (image, [executable, "image", "rm", image],
+             [[executable, "image", "ls", "-q", "--filter", "reference=" + image]])],
+            ROOT / "dist/conformance-cleanup" / ("cleanup-" + tag + ".json"),
+            cwd=ROOT, env=env, primary_error=sys.exc_info()[1])
 
 
 class DockerConformanceBackend:
@@ -256,16 +259,21 @@ class DockerConformanceBackend:
         raise AssertionError("control container could not reach conformance target")
 
     def cleanup(self):
-        for target in self._targets:
-            subprocess.run(
-                ["docker", "container", "rm", "-f", target], cwd=ROOT,
-                env=self.env, capture_output=True, timeout=20,
-            )
-        subprocess.run(
+        steps = [
+            (target, ["docker", "container", "rm", "-f", target],
+             [["docker", "ps", "-aq", "--no-trunc", "--filter", "id=" + target]])
+            for target in self._targets
+        ]
+        label = "label=com.docker.compose.project=" + self.project
+        steps.append((self.project,
             ["docker", "compose", "-f", str(self.compose), "-p", self.project,
              "down", "--volumes", "--remove-orphans"],
-            cwd=ROOT, env=self.env, capture_output=True, timeout=60,
-        )
+            [["docker", "ps", "-aq", "--filter", label],
+             ["docker", "network", "ls", "-q", "--filter", label],
+             ["docker", "volume", "ls", "-q", "--filter", label]]))
+        cleanup_owned_resources(steps,
+            ROOT / "dist/conformance-cleanup" / ("cleanup-" + self.project + ".json"),
+            cwd=ROOT, env=self.env, primary_error=sys.exc_info()[1])
 
 
 class PodmanConformanceBackend:

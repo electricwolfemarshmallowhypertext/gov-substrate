@@ -23,6 +23,10 @@ For mediated generation followed by an action, the path is:
 
 The substrate assembles governed generation context before the model receives it and checks the circuit breaker before action authorization and again before execution. Actions without a generation step begin at the action request. A policy decision and a completed action are separate audit events. An allowance records what the substrate admitted; an outcome records what happened afterward.
 
+[Tool execution and emergency stops](Tool-Execution-Contract.md) specifies
+outstanding-call handling and partial or unconfirmed external effects. Worker
+shutdown does not imply that an in-flight tool call was cancelled.
+
 | Component | Treatment |
 | --- | --- |
 | Agent, model, and worker | Untrusted. Their requested actions and generated content do not create authority. |

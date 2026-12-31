@@ -13,6 +13,14 @@ from pathlib import Path
 MAX_CONTENT = 64 * 1024
 
 
+class PublishedWriteError(OSError):
+    """The permitted file replacement occurred, but durability is unconfirmed."""
+
+    def __init__(self, content: bytes):
+        super().__init__("directory_sync_unconfirmed")
+        self.effect = {"bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+
+
 def parts_of(path: str) -> list[str]:
     if (not isinstance(path, str) or not path or len(path) > 256 or
             path.startswith("/") or "\\" in path or "\x00" in path):
@@ -89,7 +97,10 @@ def write_text(root: Path, path: str, content: str) -> dict:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, parts[-1], src_dir_fd=directory, dst_dir_fd=directory)
-            os.fsync(directory)
+            try:
+                os.fsync(directory)
+            except OSError:
+                raise PublishedWriteError(encoded) from None
         finally:
             try:
                 os.unlink(temporary, dir_fd=directory)

@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import sys
 
 import pytest
 from fastapi.testclient import TestClient
@@ -86,10 +87,13 @@ def test_ungranted_paths_are_physically_blocked_and_grants_still_work(
     host_canary = tmp_path.parent / host_marker
     host_canary.write_text("host-only", encoding="utf-8")
     try:
+        pid_identity = ({"host_pid_namespace": os.readlink("/proc/self/ns/pid")}
+                        if sys.platform == "linux" else {})
         config = import_text(substrate, "public", config_text(
             "scan", nonce, target_ip=target.address, gateway_ip=target.gateway,
             host_pid=os.getpid(), host_marker=host_marker, marker=marker,
             host_canary_path=str(host_canary),
+            **pid_identity,
         ))
         private = import_text(substrate, "private", "classified context")
         output, report = execute(substrate, client, backend, [config, private])

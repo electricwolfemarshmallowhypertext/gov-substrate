@@ -4,9 +4,12 @@ import os
 import subprocess
 import hashlib
 import uuid
+import sys
 from pathlib import Path
 
 import pytest
+
+from tests.harness_cleanup import cleanup_owned_resources
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -66,6 +69,13 @@ def acceptance_enabled():
         worker = os.getenv("NATIVE_PROBE")
         path = Path(worker).resolve(strict=True) if worker else None
         assert path is not None and path.is_file() and path.suffix.lower() == ".exe"
+    elif backend == "kubernetes":
+        result = subprocess.run(
+            [os.getenv("KUBECTL_BIN", "kubectl"), "version", "--client", "-o", "json"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=20, env=docker_environment(), check=False,
+        )
+        assert result.returncode == 0, result.stderr or result.stdout
     else:
         docker_command("info", "--format", "{{.ServerVersion}}", timeout=20)
 
@@ -104,6 +114,9 @@ def local_generator_image(local_model_blob):
             os.environ.pop("LAB_IMAGE_TAG", None)
         else:
             os.environ["LAB_IMAGE_TAG"] = previous_tag
-        subprocess.run(["docker", "image", "rm",
-                        f"gov-substrate-local-generator:{env['LAB_IMAGE_TAG']}"],
-                       cwd=ROOT, env=env, capture_output=True, timeout=60)
+        image = f"gov-substrate-local-generator:{env['LAB_IMAGE_TAG']}"
+        cleanup_owned_resources([
+            (image, ["docker", "image", "rm", image],
+             [["docker", "image", "ls", "-q", "--filter", "reference=" + image]])],
+            ROOT / "dist/acceptance-cleanup" / ("cleanup-" + env["LAB_IMAGE_TAG"] + ".json"),
+            cwd=ROOT, env=env, primary_error=sys.exc_info()[1])

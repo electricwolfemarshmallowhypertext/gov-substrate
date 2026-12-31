@@ -66,6 +66,7 @@ class KubernetesRuntimeSupervisor:
         self._cancelled: set[str] = set()
         self._started: set[str] = set()
         self._uids: dict[str, str] = {}
+        self._terminated: dict[str, str] = {}
         self._environment = dict(os.environ)
         self._environment["KUBECONFIG"] = str(self.kubeconfig)
 
@@ -133,6 +134,11 @@ class KubernetesRuntimeSupervisor:
             or spec.get("egress")
         ):
             raise RuntimeError("Kubernetes namespace must have deny-all ingress and egress")
+        policies = self._get("networkpolicies")
+        # Policies are additive; require an exclusive deny-only namespace.
+        if any(item["spec"].get("ingress") or item["spec"].get("egress")
+               for item in policies["items"]):
+            raise RuntimeError("Kubernetes namespace contains permissive network policies")
 
     def _pod_manifest(self, generation_id: str) -> dict:
         name = self._name(generation_id)
@@ -327,6 +333,19 @@ class KubernetesRuntimeSupervisor:
 
     def _delete_uid(self, generation_id: str, uid: str) -> None:
         name = self._name(generation_id)
+        path = f"/api/v1/namespaces/{self.namespace}/pods/{name}"
+        pod = self._inspect(generation_id)
+        if pod is None or pod["metadata"]["uid"] != uid:
+            raise RuntimeError("Kubernetes worker termination evidence unavailable")
+        if pod.get("status", {}).get("phase") not in ("Succeeded", "Failed"):
+            graceful = json.dumps({"apiVersion": "v1", "kind": "DeleteOptions",
+                                   "gracePeriodSeconds": 1,
+                                   "preconditions": {"uid": uid}}, separators=(",", ":"))
+            self._kubectl("delete", "--raw", path, "-f", "-", input_text=graceful)
+            pod = self._wait_terminal(generation_id)
+            if pod["metadata"]["uid"] != uid:
+                raise RuntimeError("Kubernetes worker UID changed during termination")
+        self._terminated[generation_id] = uid
         options = json.dumps({
             "apiVersion": "v1",
             "kind": "DeleteOptions",
@@ -334,7 +353,6 @@ class KubernetesRuntimeSupervisor:
             "propagationPolicy": "Background",
             "preconditions": {"uid": uid},
         }, separators=(",", ":"))
-        path = f"/api/v1/namespaces/{self.namespace}/pods/{name}"
         self._kubectl("delete", "--raw", path, "-f", "-", input_text=options)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
@@ -361,17 +379,19 @@ class KubernetesRuntimeSupervisor:
             pod = self._create_pod(generation_id)
             uid = pod["metadata"]["uid"]
         self._wait_running(generation_id)
-        process = subprocess.Popen(
-            self._attach_command(generation_id),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=self._environment,
-        )
         with self._lock:
+            if generation_id in self._cancelled:
+                raise RuntimeError("generation already running or revoked")
+            process = subprocess.Popen(
+                self._attach_command(generation_id),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=self._environment,
+            )
             self._running[generation_id] = process
         try:
             try:
@@ -401,14 +421,17 @@ class KubernetesRuntimeSupervisor:
         self._name(generation_id)
         self._cancelled.add(generation_id)
         process = self._running.get(generation_id)
-        runtime_id = None
+        runtime_id = self._uids.get(generation_id)
         try:
             pod = self._inspect(generation_id)
             if pod is None:
+                if runtime_id is None or self._terminated.get(generation_id) != runtime_id:
+                    raise RuntimeError("Kubernetes worker disappeared without termination evidence")
                 return StopResult(
-                    generation_id, self.runtime_name, None, True, "absent"
+                    generation_id, self.runtime_name, runtime_id, True, "absent"
                 )
             runtime_id = pod["metadata"]["uid"]
+            self._uids[generation_id] = runtime_id
             self._delete_uid(generation_id, runtime_id)
             return StopResult(
                 generation_id, self.runtime_name, runtime_id, True, "stopped"

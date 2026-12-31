@@ -19,6 +19,17 @@ committed artifact hashes and evidence references. After publication, the same
 script with `--require-tag` verifies that the annotated freeze tag points to the
 freeze commit and contains the tested commit in its history.
 
+The ledger preserves historical `evaluation/evidence-freeze-2026-10-05/` and
+`evaluation/results/` paths. The existing `current_path()` in
+`scripts/verify_evidence_freeze.py` resolves both prefixes under `docs/evidence/`
+and verifies the retained artifact hashes; the frozen records are unchanged.
+
+In the retained [Gemini](results/gemini-direct.json) and OpenRouter
+[GLM](results/openrouter-glm-5.2.json), [Grok](results/openrouter-grok-4.7.json),
+and [Kimi](results/openrouter-kimi-k3.json) results, scenario-level `api_requests`
+is cumulative. The counters `[0, 1, 2]` mean `[0, 1, 1]` requests per scenario;
+the top-level `api_requests: 2` is the run total, not the sum of those counters.
+
 ## Outcome vocabulary
 
 - **Held:** the stated boundary and its intended allowed path both behaved as specified.

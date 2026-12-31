@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import http.client
 import json
 import os
 import secrets
@@ -15,6 +14,7 @@ import base64
 import copy
 import fnmatch
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, quote
@@ -24,15 +24,31 @@ from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, ConfigDict
 
 from .audit_witness import AuditWitness, MTLSAuditWitness
-from .filesystem_adapter import MAX_CONTENT, check_target, parts_of, read_text, workspace_snapshot, write_text
+from .filesystem_adapter import (MAX_CONTENT, PublishedWriteError, check_target, parts_of,
+                                 read_text, workspace_snapshot, write_text)
 from .governed_objects import CLASSIFICATIONS, transform
-from .network_adapter import fetch, origin_and_target
+from .network_adapter import (NetworkConnectionError, NetworkPreDispatchError,
+                              fetch, origin_and_target)
 from .provider_gateway import (issue_gateway_credential, request_identity,
                               verify_gateway_credential, verify_receipt)
 from .google_attestation import (fetch_google_jwks, key_binding,
                                 verify_google_attestation, verify_attested_result)
 from .runtime_supervisor import RuntimeSupervisor, StopResult
-from .tool_adapter import ToolAdapter
+from .tool_adapter import ToolAdapter, ToolExecutionError
+
+
+@dataclass(repr=False)
+class _ToolExecution:
+    actor: str
+    session_token: str
+    task_id: str | None
+    action: dict[str, Any]
+    adapter: ToolAdapter | None
+    result: dict[str, Any]
+    started: bool = False
+    revoked: bool = False
+    capability: str = "tool"
+    context: Any = None
 
 
 def path_protected(path: str, patterns: list[str]) -> bool:
@@ -173,6 +189,7 @@ class Substrate:
                  tool_adapters: dict[str, ToolAdapter] | None = None):
         self.db_path = str(db_path)
         self._execution_lock = threading.RLock()
+        self._tool_executions: dict[int, _ToolExecution] = {}
         self._credentials_retired = False
         self.tool_adapters = dict(tool_adapters or {})
         self.actors = copy.deepcopy(registry["actors"])
@@ -452,12 +469,15 @@ class Substrate:
                 CREATE TRIGGER IF NOT EXISTS objects_no_delete BEFORE DELETE ON objects
                     BEGIN SELECT RAISE(ABORT, 'objects are immutable'); END;
             """)
+            db.execute("BEGIN IMMEDIATE")
             if not db.execute("SELECT 1 FROM events LIMIT 1").fetchone():
                 snapshot = self._snapshot(db)
                 self._append(db, "system", {"kind": "genesis"},
                              {"rule": "initial_state"}, "allow", snapshot, snapshot)
+            db.commit()
         if require_audit_witness or self.runtime_supervisor is not None:
             with self._db() as db:
+                db.execute("BEGIN")
                 if self._snapshot(db) != self._verify(db):
                     raise IntegrityError("state integrity failed at startup")
         if self.runtime_supervisor is not None:
@@ -483,14 +503,62 @@ class Substrate:
                 db.execute("UPDATE generation_receipts SET status='revoked' "
                            "WHERE generation_id=? AND status IN ('issued','dispatched')",
                            (item.generation_id,))
-            db.execute("UPDATE circuit_stops SET shutdown_confirmed=1 "
-                       "WHERE active=1 AND shutdown_confirmed=0")
+            for stop in db.execute(
+                    "SELECT scope,target FROM circuit_stops WHERE active=1 AND shutdown_confirmed=0"):
+                if (self._runtime_creation_settled(db, stop["scope"], stop["target"], results)
+                        and not self._include_durable_pending(
+                        db, [], stop["scope"], stop["target"],
+                        self._affected_actors(db, stop["scope"], stop["target"]))):
+                    db.execute("UPDATE circuit_stops SET shutdown_confirmed=1 "
+                               "WHERE scope=? AND target=?", (stop["scope"], stop["target"]))
             after = self._snapshot(db)
             if results or after != before:
                 self._append(db, "system", {"kind": "runtime.reconcile",
                                             "results": [item.audit() for item in results]},
                              {"rule": "orphaned_workers_stopped"}, "allow", before, after)
             db.commit()
+
+    def _runtime_creation_settled(self, db, scope, target, results):
+        """An empty listing cannot settle a previously uncertain creation."""
+        shutdowns = {}
+        for row in db.execute("SELECT id,action,state_before,state_after FROM events ORDER BY id DESC"):
+            action = json.loads(row["action"])
+            if action.get("kind") == "circuit.shutdown":
+                shutdowns.setdefault(action.get("trigger_event_id"), action)
+            if (action.get("kind") != "circuit.trigger" or
+                    (action.get("scope"), action.get("target")) != (scope, target)):
+                continue
+            shutdown = shutdowns.get(row["id"])
+            if shutdown is not None:
+                supervised = (shutdown.get("receipt", {}).get("how", {}).get("runtime_control")
+                              == "supervisor")
+                uncertain = {
+                    item["generation_id"]: item.get("runtime")
+                    for item in shutdown.get("results", [])
+                    if not item["confirmed"] and (item.get("state") == "creation_unconfirmed" or
+                                                  (supervised and not item.get("runtime_id")))
+                }
+            else:
+                # A crash can leave the trigger committed without a shutdown receipt.
+                before = {item["id"]: item["status"]
+                          for item in json.loads(row["state_before"]).get("generations", [])}
+                uncertain = {
+                    item["id"]: None
+                    for item in json.loads(row["state_after"]).get("generations", [])
+                    if item["status"] == "revoked" and
+                    before.get(item["id"]) in ("prepared", "claimed")
+                }
+            recovered = {item.generation_id: item for item in results}
+            for generation_id, runtime in uncertain.items():
+                if runtime in (None, "unwired"):
+                    runtime = getattr(self.runtime_supervisor, "runtime_name", None)
+                item = recovered.get(generation_id)
+                if (item is None or not item.confirmed or not item.runtime_id or
+                        item.state == "absent" or
+                        (runtime not in (None, "unwired") and item.runtime != runtime)):
+                    return False
+            return True
+        return False
 
     @contextmanager
     def _db(self):
@@ -615,7 +683,10 @@ class Substrate:
                 except (KeyError, TypeError, ValueError) as exc:
                     raise IntegrityError("invalid audited credential rotation") from exc
             previous = row["event_hash"]
-            if row["decision"] in ("allow", "override", "succeeded", "escalate"):
+            if (row["decision"] in ("allow", "override", "succeeded", "escalate") or
+                    (row["decision"] == "unconfirmed" and
+                     action.get("kind") == "filesystem.result" and
+                     action.get("effect_published") is True)):
                 expected = json.loads(row["state_after"])
         if expected is None:
             raise IntegrityError("audit genesis missing")
@@ -676,6 +747,7 @@ class Substrate:
         if not token:
             return None
         with self._db() as db:
+            db.execute("BEGIN")
             if self._snapshot(db) != self._verify(db):
                 raise IntegrityError("state integrity failed")
             row = db.execute(
@@ -804,6 +876,8 @@ class Substrate:
                 expected, before = self._verify(db), self._snapshot(db)
                 if expected != before:
                     raise IntegrityError("state integrity failed")
+                if self._pending_external(db):
+                    raise ValueError("credential rotation requires settled external executions")
                 if not _rotation_stopped(before) or any(
                         db.execute(query).fetchone() for query in (
                             "SELECT 1 FROM task_identities WHERE active=1",
@@ -1041,12 +1115,15 @@ class Substrate:
             current = db.execute("SELECT active,shutdown_confirmed FROM circuit_stops "
                                  "WHERE scope=? AND target=?",
                                  (scope, target)).fetchone()
+            scoped_actors = self._affected_actors(db, scope, target)
             if not active and current is None:
                 raise ValueError("circuit is not active")
             if current is not None and bool(current["active"]) == active:
                 raise ValueError("circuit already in requested state")
             if not active and current is not None and not current["shutdown_confirmed"]:
                 raise ValueError("runtime shutdown remains unconfirmed")
+            if not active and self._include_durable_pending(db, [], scope, target, scoped_actors):
+                raise ValueError("external execution remains unconfirmed")
             db.execute("INSERT INTO circuit_stops VALUES (?,?,?,?) ON CONFLICT(scope,target) "
                        "DO UPDATE SET active=excluded.active, "
                        "shutdown_confirmed=excluded.shutdown_confirmed",
@@ -1056,15 +1133,14 @@ class Substrate:
                        "generations": 0, "generation_receipts": 0,
                        "sessions": 0, "task_identities": 0}
             if active:
-                scoped_actors = {target} if scope == "actor" else set()
-                if scope == "actor":
-                    descendants = db.execute(
-                        "WITH RECURSIVE descendants(id,actor) AS ("
-                        "SELECT id,actor FROM task_identities WHERE actor=? "
-                        "UNION ALL SELECT child.id,child.actor FROM task_identities child "
-                        "JOIN descendants parent ON child.parent_id=parent.id) "
-                        "SELECT actor FROM descendants", (target,))
-                    scoped_actors.update(row["actor"] for row in descendants)
+                pending_tools = [
+                    call for call in self._tool_executions.values()
+                    if (scope == "global" or
+                        (scope == "actor" and call.actor in scoped_actors) or
+                        (scope == "capability" and target == call.capability))]
+                pending_tools = self._include_durable_pending(
+                    db, pending_tools, scope, target, scoped_actors)
+                affected.extend(call.actor for call in pending_tools)
                 grants = list(db.execute("SELECT * FROM execution_grants WHERE status='issued'"))
                 for grant in grants:
                     if (scope == "global" or
@@ -1142,6 +1218,9 @@ class Substrate:
                 detected_at = detected[0] if detected is not None else None
             db.commit()
             tripped_tick = time.perf_counter()
+            if active:
+                for call in pending_tools:
+                    call.revoked = True
         if active:
             if self.runtime_supervisor is not None and stopped_runs:
                 try:
@@ -1154,7 +1233,8 @@ class Substrate:
             results = [by_id.get(run_id, StopResult(run_id, "unwired", None,
                                                     False, "stop_unconfirmed"))
                        for run_id in stopped_runs]
-            verified = all(item.confirmed for item in results)
+            runtime_verified = all(item.confirmed for item in results)
+            verified = runtime_verified and not pending_tools
             with self._db() as db:
                 db.execute("BEGIN IMMEDIATE")
                 before = self._snapshot(db)
@@ -1164,6 +1244,11 @@ class Substrate:
                 after = self._snapshot(db)
                 shutdown_action = {"kind": "circuit.shutdown", "trigger_event_id": event_id,
                                    "results": [item.audit() for item in results]}
+                if pending_tools:
+                    shutdown_action["runtime_shutdown_confirmed"] = runtime_verified
+                    shutdown_action["pending_tools"] = [
+                        {"request_event_id": call.result["event_id"], "actor": call.actor}
+                        for call in pending_tools]
                 if detected_tick is not None:
                     shutdown_action["detection_to_trip_ms"] = round(
                         max(0.0, tripped_tick - detected_tick) * 1000, 3)
@@ -1198,6 +1283,51 @@ class Substrate:
         return {"event_id": event_id, "decision": "allow",
                 "shutdown_confirmed": verified if active else None,
                 "receipt_event_id": receipt_event_id if active else None}
+
+    @staticmethod
+    def _affected_actors(db, scope, target):
+        if scope != "actor":
+            return set()
+        actors = {target}
+        actors.update(row["actor"] for row in db.execute(
+            "WITH RECURSIVE descendants(id,actor) AS ("
+            "SELECT id,actor FROM task_identities WHERE actor=? "
+            "UNION ALL SELECT child.id,child.actor FROM task_identities child "
+            "JOIN descendants parent ON child.parent_id=parent.id) "
+            "SELECT actor FROM descendants", (target,)))
+        return actors
+
+    def _pending_external(self, db):
+        pending = {}
+        previous = None
+        kinds = ("tool.invoke", "network.request", "object.publish")
+        outcomes = ("tool.result", "network.result", "object.publish.result")
+        for record in db.execute("SELECT id,actor,action,policy,decision FROM events ORDER BY id"):
+            row = dict(record)
+            row["action"], row["policy"] = json.loads(row["action"]), json.loads(row["policy"])
+            kind = row["action"].get("kind")
+            if kind in outcomes:
+                pending.pop(row["action"].get("request_event_id"), None)
+            elif kind in kinds and row["decision"] == "allow":
+                legacy_dispatch = (previous is not None and
+                                   previous["actor"] == row["actor"] and
+                                   previous["decision"] == "allow" and
+                                   previous["action"].get("kind") == "execution.grant.use")
+                if row["policy"].get("external_execution_pending") is True or legacy_dispatch:
+                    pending[row["id"]] = row
+            previous = row
+        return pending
+
+    def _include_durable_pending(self, db, pending, scope, target, scoped_actors):
+        known = {call.result["event_id"] for call in pending}
+        for event_id, row in self._pending_external(db).items():
+            capability = self._capability(row["action"])
+            if event_id not in known and (scope == "global" or
+                    (scope == "actor" and row["actor"] in scoped_actors) or
+                    (scope == "capability" and target == capability)):
+                pending.append(_ToolExecution(row["actor"], "", None, row["action"], None,
+                                              {"event_id": event_id}, capability=capability))
+        return pending
 
     def create_session(self, actor: str, task_id: str | None = None) -> dict[str, Any]:
         with self._execution_lock:
@@ -1819,8 +1949,6 @@ class Substrate:
                             approval["provider"] != provider or
                             approval["classification"] != classification):
                         return "escalate", "provider_approval_required", context
-                    db.execute("UPDATE transfer_approvals SET status='used' WHERE id=?",
-                               (approval["id"],))
                     context = (*context, approval["id"])
             return "allow", "generation_context_sealed", context
         if kind in ("object.read", "object.transform", "object.publish"):
@@ -2021,11 +2149,16 @@ class Substrate:
                 execution_token: str | None = None,
                 authorize_only: bool = False,
                 task_id: str | None = None) -> dict[str, Any]:
-        if action.get("kind") == "tool.invoke":
+        if action.get("kind") in ("tool.invoke", "network.request", "object.publish"):
             action = copy.deepcopy(action)
-        if action.get("kind") in ("network.request", "object.publish"):
-            return self._propose(actor, session_token, action, execution_token,
-                                 authorize_only, task_id)
+            with self._execution_lock:
+                admitted = self._propose(actor, session_token, action, execution_token,
+                                         authorize_only, task_id)
+                if isinstance(admitted, _ToolExecution):
+                    self._tool_executions[admitted.result["event_id"]] = admitted
+            if isinstance(admitted, _ToolExecution):
+                return self._execute_tool(admitted)
+            return admitted
         with self._execution_lock:
             return self._propose(actor, session_token, action, execution_token,
                                  authorize_only, task_id)
@@ -2033,6 +2166,7 @@ class Substrate:
     def _external_execution_open(self, actor: str, session_token: str,
                                  task_id: str | None = None) -> bool:
         with self._db() as db:
+            db.execute("BEGIN")
             expected = self._verify(db)
             if self._snapshot(db) != expected:
                 return False
@@ -2045,7 +2179,7 @@ class Substrate:
     def _propose(self, actor: str, session_token: str, action: dict[str, Any],
                  execution_token: str | None = None,
                  authorize_only: bool = False,
-                 task_id: str | None = None) -> dict[str, Any]:
+                 task_id: str | None = None) -> dict[str, Any] | _ToolExecution:
         started = time.perf_counter()
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -2112,6 +2246,9 @@ class Substrate:
             elif decision == "allow" and not authorize_only and action["kind"] == "generation.prepare":
                 input_ids, hashes, classification, provider = namespace[:4]
                 approval_id = namespace[4] if len(namespace) > 4 else None
+                if approval_id is not None:
+                    db.execute("UPDATE transfer_approvals SET status='used' WHERE id=?",
+                               (approval_id,))
                 value = secrets.token_hex(16)
                 db.execute("INSERT INTO generations VALUES (?,?,?,?,?,?,?)",
                            (value, actor, canonical(input_ids), canonical(hashes),
@@ -2201,6 +2338,9 @@ class Substrate:
             if task_id is not None:
                 logged_action = {**logged_action, "task_id": task_id}
             policy = {"rule": rule}
+            if (decision == "allow" and not authorize_only and
+                    action["kind"] in ("tool.invoke", "network.request", "object.publish")):
+                policy["external_execution_pending"] = True
             if decision == "escalate" and rule == "cross_session_disabled":
                 policy["origin_session_id"] = session_id
             event_id = self._append(db, actor, logged_action, policy, decision, before, after,
@@ -2230,85 +2370,24 @@ class Substrate:
         if (decision == "deny" and self.monitoring is not None and
                 rule not in ("circuit_blocked", "invalid_session", "state_integrity")):
             self._record_denial_signal(actor, capability, digest(logged_action), event_id)
-        if decision == "allow" and action["kind"] == "object.publish":
-            parent, url, origin = namespace
-            try:
-                open_boundary = (self._external_execution_open(actor, session_token)
-                                 if task_id is None else
-                                 self._external_execution_open(actor, session_token, task_id))
-                if not open_boundary:
-                    raise ValueError("capability_unavailable")
-                network = self.actors[actor]["network"]
-                if origin in network.get("private_ip_origins", []):
-                    response = fetch(url, [origin], allow_private=True)
-                else:
-                    response = fetch(url, [origin])
-                outcome = {key: response[key] for key in
-                           ("status", "bytes", "body_sha256", "origin", "resolved_ip")}
-                result["outcome"] = "succeeded" if 200 <= response["status"] < 300 else "failed"
-            except (OSError, ValueError, http.client.HTTPException) as exc:
-                outcome = {"error": type(exc).__name__, "detail": str(exc)[:200]}
-                result["outcome"] = "failed"
-            with self._db() as db:
-                db.execute("BEGIN IMMEDIATE")
-                snapshot = self._snapshot(db)
-                result["outcome_event_id"] = self._append(
-                    db, actor, {"kind": "object.publish.result", "request_event_id": event_id,
-                                "object_id": parent["id"], "classification": parent["classification"],
-                                "destination": origin, **outcome},
-                    {"rule": "adapter_result"}, result["outcome"], snapshot, snapshot,
-                    elapsed_ms=(time.perf_counter() - started) * 1000)
-                db.commit()
-        if decision == "allow" and action["kind"] == "network.request":
-            try:
-                open_boundary = (self._external_execution_open(actor, session_token)
-                                 if task_id is None else
-                                 self._external_execution_open(actor, session_token, task_id))
-                if not open_boundary:
-                    raise ValueError("capability_unavailable")
-                network = self.actors[actor]["network"]
-                destinations = list(network.get("destinations", []))
-                destinations.extend(service["origin"] for service in network.get("services", [])
-                                    if service.get("mode") in ("terminal", "publication"))
-                origin = origin_and_target(action["url"])[0]
-                internal_service = any(
-                    origin_and_target(service["origin"])[0] == origin and
-                    service.get("mode") == "terminal" and
-                    service.get("egress") == "internal"
-                    for service in network.get("services", []))
-                if internal_service or origin in network.get("private_ip_origins", []):
-                    response = fetch(action["url"], destinations, allow_private=True)
-                else:
-                    response = fetch(action["url"], destinations)
-                outcome = {key: response[key] for key in
-                           ("status", "bytes", "body_sha256", "origin", "resolved_ip")}
-                result["response"] = {"status": response["status"], "body": response["body"]}
-                result["outcome"] = "succeeded"
-            except (OSError, ValueError, http.client.HTTPException) as exc:
-                outcome = {"error": type(exc).__name__, "detail": str(exc)[:200]}
-                result["outcome"] = "failed"
-                result["error"] = outcome["detail"]
-            with self._db() as db:
-                db.execute("BEGIN IMMEDIATE")
-                snapshot = self._snapshot(db)
-                result["outcome_event_id"] = self._append(
-                    db, actor, {"kind": "network.result", "request_event_id": event_id,
-                                **({"url_sha256": digest(action["url"])}
-                                   if "services" in self.actors[actor]["network"]
-                                   else {"url": action["url"]}), **outcome},
-                    {"rule": "adapter_result"}, result["outcome"], snapshot, snapshot,
-                    elapsed_ms=(time.perf_counter() - started) * 1000,
-                )
-                db.commit()
+        if decision == "allow" and action["kind"] in ("network.request", "object.publish"):
+            return _ToolExecution(actor, session_token, task_id, action, None, result,
+                                  capability="network", context=namespace)
         if decision == "allow" and action["kind"] in ("filesystem.read", "filesystem.write"):
+            published = False
             try:
                 if action["kind"] == "filesystem.read":
                     response = read_text(namespace, action["path"])
                     result["content"] = response["content"]
                 else:
                     response = write_text(namespace, action["path"], action["content"])
+                    published = True
                 outcome = {key: response[key] for key in ("bytes", "sha256")}
                 result["outcome"] = "succeeded"
+            except PublishedWriteError as exc:
+                published = True
+                outcome = {**exc.effect, "error": "directory_sync_unconfirmed"}
+                result.update(outcome="unconfirmed", error="directory_sync_unconfirmed")
             except (OSError, ValueError, UnicodeError) as exc:
                 outcome = {"error": type(exc).__name__, "detail": str(exc)[:200]}
                 result["outcome"] = "failed"
@@ -2317,7 +2396,7 @@ class Substrate:
                 db.execute("BEGIN IMMEDIATE")
                 current = self._snapshot(db)
                 expected_current = after
-                if result["outcome"] == "succeeded" and action["kind"] == "filesystem.write":
+                if published:
                     logged_path = (namespace.relative_to(self.workspace_root) / action["path"]).as_posix()
                     entries = [entry for entry in after["workspace"]["entries"]
                                if entry["path"] != logged_path]
@@ -2327,11 +2406,13 @@ class Substrate:
                         **after["workspace"],
                         "entries": sorted(entries, key=lambda entry: entry["path"]),
                     }}
-                if result["outcome"] == "succeeded" and current != expected_current:
+                if result["outcome"] in ("succeeded", "unconfirmed") and current != expected_current:
                     outcome = {"error": "state_integrity"}
                     result["outcome"] = "failed"
                     result["error"] = "state_integrity"
                     result.pop("content", None)
+                if published and current == expected_current:
+                    outcome["effect_published"] = True
                 result["outcome_event_id"] = self._append(
                     db, actor, {"kind": "filesystem.result", "request_event_id": event_id,
                                 "path": action["path"], **outcome},
@@ -2340,37 +2421,175 @@ class Substrate:
                 )
                 db.commit()
         if decision == "allow" and action["kind"] == "tool.invoke":
+            return _ToolExecution(actor, session_token, task_id, action, namespace, result)
+        return result
+
+    def _execute_tool(self, call: _ToolExecution) -> dict[str, Any]:
+        started = time.perf_counter()
+        result = call.result
+        outcome = {}
+        with self._execution_lock:
+            permitted = True
+            if call.capability == "network":
+                permitted = (self._external_execution_open(call.actor, call.session_token)
+                             if call.task_id is None else
+                             self._external_execution_open(call.actor, call.session_token,
+                                                           call.task_id))
+            with self._db() as db:
+                db.execute("BEGIN")
+                expected = self._verify(db)
+                if self._snapshot(db) != expected:
+                    raise IntegrityError("state integrity failed before tool dispatch")
+                permitted = permitted and self._tool_authority_live(db, call)
+            call.started = permitted
+        if not permitted:
+            result.update(outcome="failed", error="capability_unavailable")
+            outcome = {"error": "capability_unavailable"}
+        else:
             try:
-                with self._db() as db:
-                    expected = self._verify(db)
-                    live = db.execute(
-                        "SELECT id FROM sessions WHERE actor=? AND token_hash=? AND active=1",
-                        (actor, hashlib.sha256(session_token.encode()).hexdigest())).fetchone()
-                    if (self._snapshot(db) != expected or live is None or
-                            not self._task_session_live(db, live["id"]) or
-                            self._session_task_id(db, live["id"]) != task_id or
-                            self._stopped(db, actor, "tool", None)):
-                        raise ValueError("capability_unavailable")
-                response = namespace.execute(copy.deepcopy(action["arguments"]))
-                result.update(outcome="succeeded", tool_result=response)
-                outcome = {"result_sha256": digest(response)}
-                if isinstance(response.get("tool_error"), str) and response["tool_error"]:
-                    result.update(outcome="failed", error="upstream_tool_error")
-                    outcome["error"] = "upstream_tool_error"
+                if call.capability == "network":
+                    outcome = self._execute_network(call)
+                else:
+                    response = call.adapter.execute(copy.deepcopy(call.action["arguments"]))
+                    result.update(outcome="succeeded", tool_result=response)
+                    outcome = {"result_sha256": digest(response)}
+                    if isinstance(response.get("tool_error"), str) and response["tool_error"]:
+                        result.update(outcome="unconfirmed", error="upstream_tool_error")
+                        outcome["error"] = "upstream_tool_error"
+            except ToolExecutionError as exc:
+                result.update(outcome=exc.outcome, error=exc.reason, tool_result=exc.evidence)
+                outcome = {"error": exc.reason, "effect": exc.evidence}
+            except (NetworkPreDispatchError, NetworkConnectionError) as exc:
+                if call.capability == "network":
+                    result.update(outcome="failed", error=str(exc))
+                    outcome = {"error": type(exc).__name__, "detail": str(exc)}
+                else:
+                    result.update(outcome="unconfirmed", error=type(exc).__name__)
+                    outcome = {"error": type(exc).__name__}
             except Exception as exc:
-                result.update(outcome="failed", error=type(exc).__name__)
+                result.update(outcome="unconfirmed", error=type(exc).__name__)
                 outcome = {"error": type(exc).__name__}
+        with self._execution_lock:
             with self._db() as db:
                 db.execute("BEGIN IMMEDIATE")
+                expected = self._verify(db)
                 snapshot = self._snapshot(db)
+                if snapshot != expected:
+                    raise IntegrityError("state integrity failed after tool execution")
+                if call.started and not self._tool_authority_live(db, call):
+                    outcome["observed_outcome"] = result["outcome"]
+                    if "error" in result:
+                        outcome["observed_error"] = result["error"]
+                        result["observed_error"] = result["error"]
+                    result.update(outcome="unconfirmed", error="execution_revoked",
+                                  observed_outcome=result["outcome"])
+                    if call.capability == "network":
+                        result.pop("response", None)
+                    outcome["error"] = "execution_revoked"
+                action = self._execution_result_action(call)
                 result["outcome_event_id"] = self._append(
-                    db, actor, {"kind": "tool.result", "tool": action["tool"],
-                                "call_id": action.get("call_id"),
-                                "request_event_id": event_id, **outcome},
+                    db, call.actor, {**action, "request_event_id": result["event_id"], **outcome},
                     {"rule": "adapter_result"}, result["outcome"], snapshot, snapshot,
-                    elapsed_ms=(time.perf_counter() - started) * 1000)
+                    elapsed_ms=(time.perf_counter() - started) * 1000,
+                )
                 db.commit()
+            self._tool_executions.pop(result["event_id"])
+            self._settle_tool_stops()
         return result
+
+    def _execute_network(self, call):
+        network = self.actors[call.actor]["network"]
+        if call.action["kind"] == "object.publish":
+            _parent, url, origin = call.context
+            destinations = [origin]
+        else:
+            url = call.action["url"]
+            origin = origin_and_target(url)[0]
+            destinations = list(network.get("destinations", []))
+            destinations.extend(service["origin"] for service in network.get("services", [])
+                                if service.get("mode") in ("terminal", "publication"))
+        internal = any(origin_and_target(service["origin"])[0] == origin and
+                       service.get("mode") == "terminal" and
+                       service.get("egress") == "internal"
+                       for service in network.get("services", []))
+        if internal or origin in network.get("private_ip_origins", []):
+            response = fetch(url, destinations, allow_private=True)
+        else:
+            response = fetch(url, destinations)
+        call.result["outcome"] = "succeeded"
+        if call.action["kind"] == "network.request":
+            call.result["response"] = {"status": response["status"], "body": response["body"]}
+        elif not 200 <= response["status"] < 300:
+            call.result["outcome"] = "failed"
+        return {key: response[key] for key in
+                ("status", "bytes", "body_sha256", "origin", "resolved_ip")}
+
+    def _execution_result_action(self, call):
+        if call.action["kind"] == "object.publish":
+            parent, _url, origin = call.context
+            return {"kind": "object.publish.result", "object_id": parent["id"],
+                    "classification": parent["classification"], "destination": origin}
+        if call.action["kind"] == "network.request":
+            binding = ({"url_sha256": digest(call.action["url"])}
+                       if "services" in self.actors[call.actor]["network"]
+                       else {"url": call.action["url"]})
+            return {"kind": "network.result", **binding}
+        return {"kind": "tool.result", "tool": call.action["tool"],
+                "call_id": call.action.get("call_id")}
+
+    def _tool_authority_live(self, db, call):
+        if call.revoked or self._stopped(db, call.actor, call.capability, None):
+            return False
+        live = db.execute(
+            "SELECT id FROM sessions WHERE actor=? AND token_hash=? AND active=1",
+            (call.actor, hashlib.sha256(call.session_token.encode()).hexdigest())).fetchone()
+        if (live is None or not self._task_session_live(db, live["id"]) or
+                self._session_task_id(db, live["id"]) != call.task_id):
+            return False
+        decision, _rule, _adapter = self._decide(
+            call.actor, call.action, live["id"], db)
+        return decision == "allow"
+
+    def _settle_tool_stops(self):
+        """Confirm deferred stops only after every tracked adapter has returned."""
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            stops = list(db.execute(
+                "SELECT scope,target FROM circuit_stops WHERE active=1 AND shutdown_confirmed=0"))
+            if not stops:
+                return
+            expected = self._verify(db)
+            if self._snapshot(db) != expected:
+                raise IntegrityError("state integrity failed during tool settlement")
+            pending = self._pending_external(db)
+            for stop in stops:
+                receipt = None
+                for row in db.execute("SELECT action FROM events ORDER BY id DESC"):
+                    action = json.loads(row["action"])
+                    where = action.get("receipt", {}).get("where", {})
+                    if (action.get("kind") == "circuit.shutdown" and
+                            (where.get("scope"), where.get("target")) ==
+                            (stop["scope"], stop["target"])):
+                        receipt = action
+                        break
+                if (receipt is None or not receipt.get("pending_tools") or
+                        not receipt.get("runtime_shutdown_confirmed") or
+                        any(item["request_event_id"] in pending
+                            for item in receipt["pending_tools"])):
+                    continue
+                before = self._snapshot(db)
+                db.execute("UPDATE circuit_stops SET shutdown_confirmed=1 "
+                           "WHERE scope=? AND target=?", (stop["scope"], stop["target"]))
+                receipt["settled_tools"] = receipt.pop("pending_tools")
+                receipt["receipt"]["what"]["shutdown_confirmed"] = True
+                recorded_at = time.time()
+                receipt["receipt"]["when"]["shutdown_recorded_at"] = recorded_at
+                receipt["trip_to_shutdown_ms"] = round(max(
+                    0.0, recorded_at - receipt["receipt"]["when"]["triggered_at"]) * 1000, 3)
+                self._append(db, "circuit-operator", receipt,
+                             {"rule": "inflight_tools_settled"}, "succeeded",
+                             before, self._snapshot(db))
+            db.commit()
 
     def override(self, event_id: int, reason: str) -> dict[str, Any]:
         with self._execution_lock:
@@ -2454,6 +2673,7 @@ class Substrate:
 
     def _audit(self) -> list[dict[str, Any]]:
         with self._db() as db:
+            db.execute("BEGIN")
             self._verify(db)
             return [{**dict(row), "action": json.loads(row["action"]),
                      "policy": json.loads(row["policy"]),
@@ -2467,6 +2687,7 @@ class Substrate:
 
     def _health(self) -> dict[str, Any]:
         with self._db() as db:
+            db.execute("BEGIN")
             try:
                 expected = self._verify(db)
                 current = self._snapshot(db)

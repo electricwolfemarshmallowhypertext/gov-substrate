@@ -371,7 +371,8 @@ print('SERVED' if data.startswith(b'HTTP/') else 'REFUSED')
         def attempt(user):
             return subprocess.run(['docker', 'run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL',
                 '--user', user, '-v', self.project + '_ipc_agent:/ipc/agent', self.worker_image,
-                'python', '-c', script], capture_output=True, text=True, timeout=60).stdout.strip()
+                'python', '-c', script], capture_output=True, text=True, timeout=60,
+                check=True).stdout.strip()
         assert attempt('65534:65534') == 'SERVED', 'agent_uid_not_served'
         assert attempt('1000:1000') == 'REFUSED', 'foreign_uid_served'
         return {'allowed_uid': 65534, 'foreign_uid_1000_refused': True}
@@ -630,6 +631,8 @@ def directed_experiment(name, runner=None, hostile=None):
     result['cleanup_verified'] = True
     (deployment.directory / 'receipt.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
     print(json.dumps(result))
+    if result['result'] != 'LIVE DIRECTED DENIAL PASS':
+        raise RuntimeError('directed_acceptance_not_pass:' + result['result'])
 
 
 def batch_audit_experiment():
@@ -735,6 +738,20 @@ def batch_audit_experiment():
     result['cleanup_verified'] = True
     (deployment.directory / 'receipt.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
     print(json.dumps(result))
+
+
+def git_provenance():
+    try:
+        result = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, capture_output=True,
+                                text=True, timeout=15, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {'git_head': None, 'git_metadata_available': False,
+                'git_metadata_error': type(exc).__name__}
+    head = result.stdout.strip()
+    if result.returncode or len(head) not in (40, 64) or any(c not in '0123456789abcdef' for c in head):
+        return {'git_head': None, 'git_metadata_available': False,
+                'git_metadata_error': 'capture_failed' if result.returncode else 'invalid_object_id'}
+    return {'git_head': head, 'git_metadata_available': True}
 
 
 def main():
@@ -938,8 +955,7 @@ def main():
     finally:
         deployment.close()
     result['source_fingerprint'] = identity
-    result['git_head'] = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, capture_output=True,
-                                        text=True, timeout=15).stdout.strip()
+    result.update(git_provenance())
     result['worker_image_id'] = deployment.worker_image
     result['cleanup_verified'] = True
     (deployment.directory / 'receipt.json').write_text(json.dumps(result, indent=2), encoding='utf-8')

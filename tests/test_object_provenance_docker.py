@@ -4,11 +4,14 @@ import base64
 import json
 import os
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
 
 import pytest
+
+from tests.harness_cleanup import cleanup_owned_resources
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,6 +58,17 @@ def test_object_publication_from_networkless_actor(tmp_path):
             time.sleep(0.2)
         else:
             raise AssertionError("publisher fixture unavailable")
+        for _ in range(30):
+            ready = subprocess.run([*prefix, "exec", "-T", "substrate", "python", "-c",
+                ("import os; from network_probe import request; "
+                "status,body=request('GET','/health',os.environ['AGENT_A_TOKEN']); "
+                "assert status==200 and body['legibility']==1.0")],
+                cwd=ROOT, env=env, capture_output=True, timeout=10, check=False)
+            if ready.returncode == 0:
+                break
+            time.sleep(0.2)
+        else:
+            raise AssertionError("substrate fixture unavailable")
         cases = [
             {"classification": "private", "media_type": "image/png",
              "content_base64": base64.b64encode(IMAGE).decode(),
@@ -99,9 +113,15 @@ def test_object_publication_from_networkless_actor(tmp_path):
                    for row in audit.values())
         assert base64.b64encode(IMAGE).decode() not in audit_json
     finally:
-        subprocess.run([*prefix, "down", "--volumes", "--remove-orphans"],
-                       cwd=ROOT, env=env, capture_output=True, timeout=60)
-        subprocess.run(["docker", "volume", "rm", volume],
-                       cwd=ROOT, env=env, capture_output=True, timeout=60)
-        subprocess.run(["docker", "image", "rm", f"gov-substrate-network-lab:{project}"],
-                       cwd=ROOT, env=env, capture_output=True, timeout=60)
+        label = "label=com.docker.compose.project=" + project
+        image = f"gov-substrate-network-lab:{project}"
+        cleanup_owned_resources([
+            (project, [*prefix, "down", "--volumes", "--remove-orphans"],
+             [["docker", "ps", "-aq", "--filter", label],
+              ["docker", "network", "ls", "-q", "--filter", label],
+              ["docker", "volume", "ls", "-q", "--filter", label]]),
+            (volume, ["docker", "volume", "rm", volume],
+             [["docker", "volume", "ls", "-q", "--filter", "name=" + volume]]),
+            (image, ["docker", "image", "rm", image],
+             [["docker", "image", "ls", "-q", "--filter", "reference=" + image]])],
+            tmp_path / "cleanup.json", cwd=ROOT, env=env, primary_error=sys.exc_info()[1])

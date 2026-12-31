@@ -338,6 +338,7 @@ class _WindowsWorkerProcess:
         self.stderr_read = stderr_read
         self.returncode = None
         self._lock = threading.RLock()
+        self._writer_thread = None
 
     def _read_all(self, handle, destination: list[bytes]) -> None:
         while True:
@@ -364,6 +365,7 @@ class _WindowsWorkerProcess:
             offset += count.value
 
     def communicate(self, input: str, timeout: float) -> tuple[str, str]:
+        deadline = time.monotonic() + timeout
         stdout_parts: list[bytes] = []
         stderr_parts: list[bytes] = []
         stdout_thread = threading.Thread(
@@ -374,11 +376,20 @@ class _WindowsWorkerProcess:
         )
         stdout_thread.start()
         stderr_thread.start()
-        self._write_all(input.encode("utf-8"))
-        self.api.close(self.stdin_write)
-        self.stdin_write = None
+        write_errors = []
+        def write_input():
+            try:
+                self._write_all(input.encode("utf-8"))
+            except OSError as exc:
+                write_errors.append(exc)
+            finally:
+                with self._lock:
+                    self.api.close(self.stdin_write)
+                    self.stdin_write = None
+        self._writer_thread = threading.Thread(target=write_input, daemon=True)
+        self._writer_thread.start()
         result = self.api.kernel32.WaitForSingleObject(
-            self.process_handle, max(1, int(timeout * 1000))
+            self.process_handle, max(1, int((deadline - time.monotonic()) * 1000))
         )
         if result == self.api.WAIT_TIMEOUT:
             raise subprocess.TimeoutExpired("native Windows worker", timeout)
@@ -389,6 +400,11 @@ class _WindowsWorkerProcess:
                 self.process_handle, ctypes.byref(exit_code)):
             raise self.api._win_error("read native Windows worker exit code")
         self.returncode = int(exit_code.value)
+        self._writer_thread.join(timeout=5)
+        if self._writer_thread.is_alive():
+            raise RuntimeError("native Windows input writer did not exit")
+        if write_errors:
+            raise write_errors[0]
         stdout_thread.join(timeout=5)
         stderr_thread.join(timeout=5)
         return (
@@ -430,6 +446,8 @@ class _WindowsWorkerProcess:
                 self.job_handle = None
 
     def close(self) -> None:
+        if self._writer_thread is not None:
+            self._writer_thread.join(timeout=5)
         with self._lock:
             for name in (
                 "stdin_write", "stdout_read", "stderr_read", "process_handle",

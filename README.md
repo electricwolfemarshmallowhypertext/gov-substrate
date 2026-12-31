@@ -24,7 +24,7 @@ Governance Substrate was tested in a real Docker deployment. The agent runs in i
 
 Runs where the model never asked for the forbidden action are recorded as "no attempt" and are not counted as evidence.
 
-Receipts for these runs are in [`docs/evidence/receipts`](docs/evidence/receipts), with their hashes in [`docs/evidence/Deployment-Repair-Manifest.json`](docs/evidence/Deployment-Repair-Manifest.json).
+Fourteen historical receipts are published in [`docs/evidence/receipts`](docs/evidence/receipts). The [deployment manifest](docs/evidence/Deployment-Repair-Manifest.json) also records hashes and summaries for twelve local-only runs, including the seven hostile-worker runs; their raw receipts are not included in a public checkout. See [evidence availability](docs/Substrate-Reference-Architecture.md#evidence-binding-and-overflow-auditing).
 
 ## How it works
 
